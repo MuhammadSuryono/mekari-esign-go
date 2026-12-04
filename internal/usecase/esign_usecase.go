@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -36,8 +38,13 @@ type DocumentMapping struct {
 	Signing          bool                     `json:"signing"`
 	Stamping         bool                     `json:"stamping"`
 	// StampInline is true when e-meterai was sent together with request_global_sign.
-	// Webhook must not call /documents/stamp again for these documents.
+	// Status sync must not call /documents/stamp again for these documents.
 	StampInline bool `json:"stamp_inline,omitempty"`
+	// Stage is the local side-effect guard: signed_saved, stamp_requested, finished.
+	Stage string `json:"stage,omitempty"`
+	// ActiveDocumentID is the Mekari document id to read on the next status sync.
+	// It changes when /documents/stamp returns a new document id.
+	ActiveDocumentID string `json:"active_document_id,omitempty"`
 }
 
 type EsignUsecase interface {
@@ -45,6 +52,8 @@ type EsignUsecase interface {
 	GetDocuments(ctx context.Context, email string, page, perPage int) (*entity.DocumentListResponse, error)
 	GetDocumentDetail(ctx context.Context, id string) (*entity.DocumentResponse, error)
 	GlobalRequestSign(ctx context.Context, req *entity.GlobalSignRequest) (*entity.GlobalSignResult, error)
+	// SyncDocumentStatusBatch accepts NAV entry numbers and refreshes each document in the background.
+	SyncDocumentStatusBatch(entryNos []int)
 	// GetDocumentMapping retrieves email and invoice number by document ID from Redis
 	GetDocumentMapping(ctx context.Context, documentID string) (*DocumentMapping, error)
 }
@@ -239,7 +248,7 @@ func (u *esignUsecase) GlobalRequestSign(ctx context.Context, req *entity.Global
 		zap.String("status", response.Data.Attributes.Status),
 	)
 
-	// Save document mapping to Redis for webhook processing
+	// Save document mapping to Redis so status sync can continue the document
 	u.saveDocumentAndEntryNoToCache(ctx, req, response, entryNo)
 
 	return &entity.GlobalSignResult{
@@ -250,8 +259,6 @@ func (u *esignUsecase) GlobalRequestSign(ctx context.Context, req *entity.Global
 }
 
 func (u *esignUsecase) saveDocumentAndEntryNoToCache(ctx context.Context, req *entity.GlobalSignRequest, response *entity.GlobalSignResponse, entryNo int) {
-	// Key: mekari:document:{document_id}, Value: JSON with all necessary info
-	documentKey := documentKeyPrefix + response.Data.ID
 	mapping := DocumentMapping{
 		DocumentID:       response.Data.ID,
 		Email:            req.Email,
@@ -259,40 +266,65 @@ func (u *esignUsecase) saveDocumentAndEntryNoToCache(ctx context.Context, req *e
 		Filename:         response.Data.Attributes.Filename,
 		StampPositions:   req.StampPositions,
 		DocumentDeadline: req.DocumentDeadline,
-		EntryNo:          req.EntryNo,
+		EntryNo:          entryNo,
 		Signing:          req.Signing,
 		Stamping:         req.Stamping,
 		StampInline:      req.Stamping && req.StampPositions != nil,
+		ActiveDocumentID: response.Data.ID,
 	}
-	mappingJSON, _ := json.Marshal(mapping)
-	if err := u.redisClient.Set(ctx, documentKey, string(mappingJSON), 0); err != nil {
+	if err := saveDocumentMapping(ctx, u.redisClient, &mapping); err != nil {
 		u.logger.Warn("Failed to save document mapping to Redis",
 			zap.String("document_id", response.Data.ID),
 			zap.String("email", req.Email),
 			zap.String("invoice_number", req.InvoiceNumber),
 			zap.Error(err),
 		)
-		// Don't fail the request, just log warning
-	} else {
-		u.logger.Info("Document mapping saved to Redis",
-			zap.String("key", documentKey),
-			zap.String("email", req.Email),
-			zap.String("invoice_number", req.InvoiceNumber),
-			zap.Bool("has_stamp_positions", req.StampPositions != nil),
-			zap.Bool("stamp_inline", mapping.StampInline),
-		)
+		return
 	}
 
-	byEntryNoKey := entryNoKeyPrefix + strconv.Itoa(entryNo)
-	if err := u.redisClient.Set(ctx, byEntryNoKey, string(mappingJSON), 0); err != nil {
-		u.logger.Warn("Failed to save entry no mapping to Redis",
-			zap.String("document_id", response.Data.ID),
-			zap.String("email", req.Email),
-			zap.String("invoice_number", req.InvoiceNumber),
-			zap.Error(err),
-		)
-		// Don't fail the request, just log warning
+	u.logger.Info("Document mapping saved to Redis",
+		zap.String("document_id", response.Data.ID),
+		zap.String("email", req.Email),
+		zap.String("invoice_number", req.InvoiceNumber),
+		zap.Bool("has_stamp_positions", req.StampPositions != nil),
+		zap.Bool("stamp_inline", mapping.StampInline),
+	)
+}
+
+func (u *esignUsecase) SyncDocumentStatusBatch(entryNos []int) {
+	u.logger.Info("Accepted document status sync", zap.Int("count", len(entryNos)))
+	go u.runStatusSync(entryNos)
+}
+
+func (u *esignUsecase) runStatusSync(entryNos []int) {
+	sem := make(chan struct{}, statusSyncConcurrency)
+	var wg sync.WaitGroup
+	for _, entryNo := range entryNos {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(n int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if rec := recover(); rec != nil {
+					u.logger.Error("Document status sync panicked",
+						zap.Int("entry_no", n),
+						zap.Any("panic", rec),
+					)
+				}
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			if err := u.wbUsecase.ProcessDocumentStatus(ctx, n); err != nil {
+				u.logger.Error("Document status sync failed",
+					zap.Int("entry_no", n),
+					zap.Error(err),
+				)
+			}
+		}(entryNo)
 	}
+	wg.Wait()
 }
 
 func (u *esignUsecase) stampingProcess(ctx context.Context, req *entity.GlobalSignRequest, entryNo int) (*entity.GlobalSignResult, error) {
@@ -323,7 +355,7 @@ func (u *esignUsecase) stampingProcess(ctx context.Context, req *entity.GlobalSi
 		return nil, fmt.Errorf("failed to download signed document: %w", err)
 	}
 
-	if err := u.wbUsecase.RequestStamping(ctx, req.Email, signedContent, mapping); err != nil {
+	if err := u.wbUsecase.RequestStamping(ctx, req.Email, signedContent, &mapping); err != nil {
 		u.logger.Error("Failed to request stamping",
 			zap.String("document_id", mapping.DocumentID),
 			zap.Error(err),

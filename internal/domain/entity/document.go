@@ -39,6 +39,16 @@ type DocumentResponse struct {
 	Attributes DocumentAttributes `json:"attributes"`
 }
 
+// DocumentStatusSyncRequest is the NAV batch that refreshes Mekari document status.
+type DocumentStatusSyncRequest struct {
+	Items []DocumentStatusSyncItem `json:"items"`
+}
+
+// DocumentStatusSyncItem identifies one NAV log row to refresh.
+type DocumentStatusSyncItem struct {
+	EntryNo int `json:"entry_no"`
+}
+
 type DocumentAttributes struct {
 	Filename       string    `json:"filename"`
 	Category       string    `json:"category"`

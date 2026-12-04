@@ -198,14 +198,10 @@ func (r *esignRepository) GlobalRequestSign(ctx context.Context, email string, r
 		)
 	}
 
-	// Build callback URL
-	callbackURL := r.config.App.BaseURL + "/webhook/mekari"
-
 	mekariReq := &entity.MekariSignRequest{
 		Doc:              base64Doc,
 		Filename:         filename,
 		Signers:          mekariSigners,
-		CallbackURL:      callbackURL,
 		DocumentDeadline: req.DocumentDeadline,
 		EntryNo:          req.EntryNo,
 	}

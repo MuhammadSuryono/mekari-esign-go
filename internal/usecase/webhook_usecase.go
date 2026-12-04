@@ -32,7 +32,9 @@ const (
 type WebhookUsecase interface {
 	// ProcessWebhook processes the webhook callback from Mekari eSign
 	ProcessWebhook(ctx context.Context, payload *entity.WebhookPayload) error
-	RequestStamping(ctx context.Context, email string, signedPDFContent []byte, mapping DocumentMapping) error
+	// ProcessDocumentStatus reads Mekari document detail for one NAV entry and runs the same file actions as the webhook.
+	ProcessDocumentStatus(ctx context.Context, entryNo int) error
+	RequestStamping(ctx context.Context, email string, signedPDFContent []byte, mapping *DocumentMapping) error
 	DownloadDocument(ctx context.Context, email, docURL string) ([]byte, error)
 }
 
@@ -153,179 +155,11 @@ func (u *webhookUsecase) ProcessWebhook(ctx context.Context, payload *entity.Web
 	if invoiceNumber == "" {
 		invoiceNumber = extractInvoiceNumber(payload.Data.Attributes.Filename)
 	}
-
-	// Build document info
-	docInfo := &entity.DocumentInfo{
-		DocumentID:     documentID,
-		Email:          email,
-		InvoiceNumber:  invoiceNumber,
-		Filename:       payload.Data.Attributes.Filename,
-		SigningStatus:  payload.Data.Attributes.SigningStatus,
-		StampingStatus: payload.Data.Attributes.StampingStatus,
-		DocURL:         payload.Data.Attributes.DocURL,
-		UpdatedAt:      time.Now(),
+	if mapping.InvoiceNumber == "" {
+		mapping.InvoiceNumber = invoiceNumber
 	}
 
-	// Save document info to Redis
-	docInfoKey := documentInfoKeyPrefix + documentID
-	docInfoJSON, err := json.Marshal(docInfo)
-	if err != nil {
-		u.logger.Error("Failed to marshal document info", zap.Error(err))
-		return fmt.Errorf("failed to marshal document info: %w", err)
-	}
-
-	if err := u.redisClient.Set(ctx, docInfoKey, string(docInfoJSON), 0); err != nil {
-		u.logger.Error("Failed to save document info to Redis", zap.Error(err))
-		return fmt.Errorf("failed to save document info: %w", err)
-	}
-
-	u.logger.Info("Document info saved to Redis",
-		zap.String("key", docInfoKey),
-		zap.String("email", email),
-		zap.String("invoice_number", invoiceNumber),
-	)
-
-	// Send log entry to NAV
-	if err := u.sendNAVLogEntry(ctx, payload, &mapping); err != nil {
-		u.logger.Warn("Failed to send log entry to NAV",
-			zap.String("document_id", documentID),
-			zap.Error(err),
-		)
-		// Don't fail the webhook processing, just log warning
-	}
-
-	// Get NAV setup for file paths
-	var progressPath, finishPath string
-	navSetup, err := u.getNAVSetupCached(ctx, mapping.EntryNo)
-	if err != nil {
-		u.logger.Warn("Failed to get NAV setup, using config values", zap.Error(err))
-	}
-	if navSetup != nil {
-		progressPath = navSetup.FileLocationProcess
-		finishPath = navSetup.FileLocationIn
-		u.logger.Info("Using NAV setup paths",
-			zap.String("progress_path", progressPath),
-			zap.String("finish_path", finishPath),
-		)
-	}
-
-	// Handle signing completed
-	if payload.Data.Attributes.SigningStatus == "completed" && payload.Data.Attributes.StampingStatus != "success" {
-		u.logger.Info("Signing completed",
-			zap.String("document_id", documentID),
-			zap.String("stamping_status", payload.Data.Attributes.StampingStatus),
-			zap.Bool("stamp_inline", mapping.StampInline),
-		)
-
-		// Download a signed document
-		signedContent, err := u.DownloadDocument(ctx, email, payload.Data.Attributes.DocURL)
-		if err != nil {
-			u.logger.Error("Failed to download signed document",
-				zap.String("document_id", documentID),
-				zap.Error(err),
-			)
-			return fmt.Errorf("failed to download signed document: %w", err)
-		}
-
-		// Deferred stamp only: sign-then-stamp (legacy / stamp-only). Combined sign+stamp
-		// already sent e-meterai in request_global_sign — do not POST /documents/stamp again.
-		deferredStamp := !mapping.StampInline &&
-			payload.Data.Attributes.StampingStatus == "none" &&
-			mapping.StampPositions != nil &&
-			mapping.Stamping
-
-		if deferredStamp {
-			u.logger.Info("Stamping required, sending stamp request",
-				zap.String("document_id", documentID),
-			)
-
-			if err := u.replaceDocumentInProgress(invoiceNumber, signedContent, progressPath); err != nil {
-				u.logger.Error("Failed to replace document in progress",
-					zap.String("document_id", documentID),
-					zap.Error(err),
-				)
-			}
-
-			if err := u.RequestStamping(ctx, email, signedContent, mapping); err != nil {
-				u.logger.Error("Failed to request stamping",
-					zap.String("document_id", documentID),
-					zap.Error(err),
-				)
-				// Don't return error, just log it - stamping can be retried
-			}
-		} else {
-			if mapping.StampInline {
-				u.logger.Info("Skipping deferred stamp request; e-meterai already sent inline",
-					zap.String("document_id", documentID),
-					zap.String("stamping_status", payload.Data.Attributes.StampingStatus),
-				)
-			}
-
-			if err := u.replaceDocumentInProgress(invoiceNumber, signedContent, progressPath); err != nil {
-				u.logger.Error("Failed to replace document in progress",
-					zap.String("document_id", documentID),
-					zap.Error(err),
-				)
-			}
-		}
-	}
-
-	// Handle stamping completed - download a final document and save to finish
-	if payload.Data.Attributes.StampingStatus == "success" {
-		u.logger.Info("Stamping completed, downloading final document",
-			zap.String("document_id", documentID),
-		)
-
-		// Use the filename from mapping (original filename)
-		originalFilename := mapping.Filename
-		if originalFilename == "" {
-			originalFilename = payload.Data.Attributes.Filename
-		}
-
-		finalContent, err := u.DownloadDocument(ctx, email, payload.Data.Attributes.DocURL)
-		if err != nil {
-			u.logger.Error("Failed to download final document",
-				zap.String("document_id", documentID),
-				zap.Error(err),
-			)
-			return fmt.Errorf("failed to download final document: %w", err)
-		}
-
-		// Save to finish folder and delete from progress (use NAV setup paths if available)
-		if finishPath != "" && progressPath != "" {
-			err = u.docService.SaveToFinishAndDeleteProgressWithPath(originalFilename, finalContent, finishPath, progressPath)
-		} else {
-			err = u.docService.SaveToFinishAndDeleteProgress(originalFilename, finalContent)
-		}
-		if err != nil {
-			u.logger.Error("Failed to save final document to finish folder",
-				zap.String("document_id", documentID),
-				zap.String("filename", originalFilename),
-				zap.String("finish_path", finishPath),
-				zap.Error(err),
-			)
-			return fmt.Errorf("failed to save final document: %w", err)
-		}
-
-		u.logger.Info("Stamped document saved to finish folder",
-			zap.String("document_id", documentID),
-			zap.String("filename", originalFilename),
-			zap.String("finish_path", finishPath),
-			zap.Int("size_bytes", len(finalContent)),
-		)
-
-		err = u.redisClient.Del(ctx, documentInfoKeyPrefix+documentID)
-		if err != nil {
-			u.logger.Error("Failed to delete document info from Redis", zap.Error(err))
-		}
-
-		err = u.redisClient.Del(ctx, entryNoKeyPrefix+strconv.Itoa(mapping.EntryNo))
-		if err != nil {
-			u.logger.Error("Failed to delete entry number mapping from Redis", zap.Error(err))
-		}
-	}
-
-	return nil
+	return u.applyDocumentStatus(ctx, &mapping, payload)
 }
 
 func (u *webhookUsecase) DownloadDocument(ctx context.Context, email, docURL string) ([]byte, error) {
@@ -420,7 +254,10 @@ func (u *webhookUsecase) replaceDocumentInProgress(invoiceNumber string, content
 	return nil
 }
 
-func (u *webhookUsecase) RequestStamping(ctx context.Context, email string, signedPDFContent []byte, mapping DocumentMapping) error {
+func (u *webhookUsecase) RequestStamping(ctx context.Context, email string, signedPDFContent []byte, mapping *DocumentMapping) error {
+	if mapping == nil {
+		return fmt.Errorf("document mapping is required")
+	}
 	if mapping.StampPositions == nil {
 		return fmt.Errorf("stamp positions is required")
 	}
@@ -452,13 +289,11 @@ func (u *webhookUsecase) RequestStamping(ctx context.Context, email string, sign
 		})
 	}
 
-	// Build stamp request
+	// Build stamp request. Completion is detected by status sync, not a Mekari webhook.
 	stampReq := &entity.StampRequest{
-		Doc:         base64Doc,
-		Filename:    mapping.Filename,
-		Annotations: annotations,
-		CallbackURL: u.config.App.BaseURL + "/webhook/mekari",
-		//CallbackURL:      "https://webhook.site/a5cb41ad-f84e-4ce6-b1f9-a20c6879f531",
+		Doc:              base64Doc,
+		Filename:         mapping.Filename,
+		Annotations:      annotations,
 		DocumentDeadline: mapping.DocumentDeadline,
 	}
 
@@ -485,28 +320,33 @@ func (u *webhookUsecase) RequestStamping(ctx context.Context, email string, sign
 		return fmt.Errorf("failed to send stamp request: %w", err)
 	}
 
+	if stampResp.Data == nil || stampResp.Data.ID == "" {
+		return fmt.Errorf("stamp response missing document id")
+	}
+
 	u.logger.Info("Stamp request successful",
 		zap.String("stamp_doc_id", stampResp.Data.ID),
 		zap.String("status", stampResp.Data.Attributes.Status),
 	)
 
-	// Save stamp document ID -> original mapping to Redis
-	// This is needed to retrieve the original filename when stamping completes
-	stampDocKey := documentKeyPrefix + stampResp.Data.ID
-	mappingJSON, _ := json.Marshal(mapping)
-	if err := u.redisClient.Set(ctx, stampDocKey, string(mappingJSON), 0); err != nil {
-		u.logger.Warn("Failed to save stamp document mapping to Redis",
+	mapping.Stage = stageStampRequested
+	mapping.ActiveDocumentID = stampResp.Data.ID
+	if err := saveDocumentMapping(ctx, u.redisClient, mapping); err != nil {
+		u.logger.Error("Stamp request succeeded but stage was not saved",
 			zap.String("stamp_doc_id", stampResp.Data.ID),
+			zap.Int("entry_no", mapping.EntryNo),
 			zap.Error(err),
 		)
-	} else {
-		u.logger.Info("Stamp document mapping saved to Redis",
-			zap.String("key", stampDocKey),
-			zap.String("email", email),
-			zap.String("invoice_number", mapping.InvoiceNumber),
-			zap.String("filename", mapping.Filename),
-		)
+		return fmt.Errorf("stamp succeeded but failed to save stage: %w", err)
 	}
+
+	u.logger.Info("Stamp document mapping saved to Redis",
+		zap.String("stamp_doc_id", stampResp.Data.ID),
+		zap.String("email", email),
+		zap.String("invoice_number", mapping.InvoiceNumber),
+		zap.String("filename", mapping.Filename),
+		zap.Int("entry_no", mapping.EntryNo),
+	)
 
 	return nil
 }

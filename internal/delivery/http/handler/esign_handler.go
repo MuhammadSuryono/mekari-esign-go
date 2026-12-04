@@ -167,3 +167,53 @@ func (h *EsignHandler) GlobalRequestSign(c *fiber.Ctx) error {
 		entity.NewSuccessResponse(result, result.Message),
 	)
 }
+
+// SyncDocumentStatusBatch godoc
+// @Summary Sync document status for NAV rows
+// @Description Reads Mekari document detail for each entry and continues download, folder move, and stamping. Result is patched back to NAV.
+// @Tags esign
+// @Accept json
+// @Produce json
+// @Param request body entity.DocumentStatusSyncRequest true "Entries to sync"
+// @Success 202 {object} entity.APIResponse
+// @Failure 400 {object} entity.APIResponse
+// @Router /api/v1/esign/documents/detail/batch [post]
+func (h *EsignHandler) SyncDocumentStatusBatch(c *fiber.Ctx) error {
+	var req entity.DocumentStatusSyncRequest
+	if err := c.BodyParser(&req); err != nil {
+		h.logger.Error("Failed to parse status sync request", zap.Error(err))
+		return c.Status(fiber.StatusBadRequest).JSON(
+			entity.NewErrorResponse("BAD_REQUEST", "Invalid request body"),
+		)
+	}
+	if len(req.Items) == 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(
+			entity.NewErrorResponse("BAD_REQUEST", "At least one item is required"),
+		)
+	}
+	if len(req.Items) > usecase.MaxStatusSyncBatch {
+		return c.Status(fiber.StatusBadRequest).JSON(
+			entity.NewErrorResponse("BAD_REQUEST", "Batch limit is 50"),
+		)
+	}
+
+	entryNos := make([]int, 0, len(req.Items))
+	seen := make(map[int]struct{}, len(req.Items))
+	for _, item := range req.Items {
+		if item.EntryNo <= 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(
+				entity.NewErrorResponse("BAD_REQUEST", "entry_no must be greater than 0"),
+			)
+		}
+		if _, ok := seen[item.EntryNo]; ok {
+			continue
+		}
+		seen[item.EntryNo] = struct{}{}
+		entryNos = append(entryNos, item.EntryNo)
+	}
+
+	h.usecase.SyncDocumentStatusBatch(entryNos)
+	return c.Status(fiber.StatusAccepted).JSON(
+		entity.NewSuccessResponse(map[string]int{"accepted": len(entryNos)}, "Document status sync accepted"),
+	)
+}
