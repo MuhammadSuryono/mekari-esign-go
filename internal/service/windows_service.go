@@ -13,15 +13,14 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-const ServiceName = "MekariEsign"
-const ServiceDisplayName = "Mekari E-Sign Service"
 const ServiceDescription = "Mekari E-Sign Integration Service for document signing"
 
 var elog debug.Log
 
 // MekariEsignService implements svc.Handler
 type MekariEsignService struct {
-	app *Application
+	app  *Application
+	name string
 }
 
 func (s *MekariEsignService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (ssec bool, errno uint32) {
@@ -32,7 +31,7 @@ func (s *MekariEsignService) Execute(args []string, r <-chan svc.ChangeRequest, 
 	go s.app.Run()
 
 	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
-	elog.Info(1, fmt.Sprintf("%s service started", ServiceName))
+	elog.Info(1, fmt.Sprintf("%s service started", s.name))
 
 loop:
 	for {
@@ -42,7 +41,7 @@ loop:
 			case svc.Interrogate:
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				elog.Info(1, fmt.Sprintf("%s service stopping", ServiceName))
+				elog.Info(1, fmt.Sprintf("%s service stopping", s.name))
 				s.app.Shutdown()
 				break loop
 			default:
@@ -54,50 +53,57 @@ loop:
 	return
 }
 
-// RunService runs the service
-func RunService(isDebug bool, app *Application) {
+// RunService runs the service under the given Windows service name.
+func RunService(isDebug bool, app *Application, name string) {
 	var err error
 	if isDebug {
-		elog = debug.New(ServiceName)
+		elog = debug.New(name)
 	} else {
-		elog, err = eventlog.Open(ServiceName)
+		elog, err = eventlog.Open(name)
 		if err != nil {
 			return
 		}
 	}
 	defer elog.Close()
 
-	elog.Info(1, fmt.Sprintf("starting %s service", ServiceName))
+	elog.Info(1, fmt.Sprintf("starting %s service", name))
 	run := svc.Run
 	if isDebug {
 		run = debug.Run
 	}
-	err = run(ServiceName, &MekariEsignService{app: app})
+	err = run(name, &MekariEsignService{app: app, name: name})
 	if err != nil {
-		elog.Error(1, fmt.Sprintf("%s service failed: %v", ServiceName, err))
+		elog.Error(1, fmt.Sprintf("%s service failed: %v", name, err))
 		return
 	}
-	elog.Info(1, fmt.Sprintf("%s service stopped", ServiceName))
+	elog.Info(1, fmt.Sprintf("%s service stopped", name))
 }
 
-// InstallService installs the Windows service
-func InstallService(exePath string) error {
+// InstallService installs a Windows service with the given name.
+// The binary path includes "-service <name>" so svc.Run matches the SCM name.
+func InstallService(exePath, name string) error {
+	if err := ValidateServiceName(name); err != nil {
+		return err
+	}
+
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
 
-	s, err := m.OpenService(ServiceName)
+	s, err := m.OpenService(name)
 	if err == nil {
 		s.Close()
-		return fmt.Errorf("service %s already exists", ServiceName)
+		return fmt.Errorf("service %s already exists", name)
 	}
 
-	s, err = m.CreateService(ServiceName, exePath, mgr.Config{
-		DisplayName: ServiceDisplayName,
-		Description: ServiceDescription,
-		StartType:   mgr.StartAutomatic, // Auto-start on boot
+	binaryPath := `"` + exePath + `" -service ` + name
+	s, err = m.CreateService(name, exePath, mgr.Config{
+		DisplayName:    DisplayNameFor(name),
+		Description:    ServiceDescription,
+		StartType:      mgr.StartAutomatic, // Auto-start on boot
+		BinaryPathName: binaryPath,
 	})
 	if err != nil {
 		return err
@@ -105,7 +111,7 @@ func InstallService(exePath string) error {
 	defer s.Close()
 
 	// Setup event log source
-	err = eventlog.InstallAsEventCreate(ServiceName, eventlog.Error|eventlog.Warning|eventlog.Info)
+	err = eventlog.InstallAsEventCreate(name, eventlog.Error|eventlog.Warning|eventlog.Info)
 	if err != nil {
 		// Non-fatal error
 		fmt.Printf("Warning: could not install event log source: %v\n", err)
@@ -125,39 +131,43 @@ func InstallService(exePath string) error {
 	return nil
 }
 
-// UninstallService removes the Windows service
-func UninstallService() error {
+// UninstallService removes the Windows service with the given name.
+func UninstallService(name string) error {
+	if err := ValidateServiceName(name); err != nil {
+		return err
+	}
+
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
 
-	s, err := m.OpenService(ServiceName)
+	s, err := m.OpenService(name)
 	if err != nil {
-		return fmt.Errorf("service %s not installed", ServiceName)
+		return fmt.Errorf("service %s not installed", name)
 	}
 	defer s.Close()
 
 	// Remove event log source
-	eventlog.Remove(ServiceName)
+	eventlog.Remove(name)
 
-	err = s.Delete()
-	if err != nil {
-		return err
-	}
-	return nil
+	return s.Delete()
 }
 
-// StartService starts the Windows service
-func StartService() error {
+// StartService starts the Windows service with the given name.
+func StartService(name string) error {
+	if err := ValidateServiceName(name); err != nil {
+		return err
+	}
+
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
 
-	s, err := m.OpenService(ServiceName)
+	s, err := m.OpenService(name)
 	if err != nil {
 		return err
 	}
@@ -166,15 +176,19 @@ func StartService() error {
 	return s.Start()
 }
 
-// StopService stops the Windows service
-func StopService() error {
+// StopService stops the Windows service with the given name.
+func StopService(name string) error {
+	if err := ValidateServiceName(name); err != nil {
+		return err
+	}
+
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
 
-	s, err := m.OpenService(ServiceName)
+	s, err := m.OpenService(name)
 	if err != nil {
 		return err
 	}

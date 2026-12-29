@@ -20,7 +20,12 @@ func main() {
 	debug := flag.Bool("debug", false, "Run in debug/console mode")
 	update := flag.Bool("update", false, "Check and apply updates from GitHub")
 	version := flag.Bool("version", false, "Show version information")
+	serviceName := flag.String("service", service.DefaultServiceName, "Windows service name (for multiple instances)")
 	flag.Parse()
+
+	if err := service.ValidateServiceName(*serviceName); err != nil {
+		log.Fatalf("Invalid -service value: %v", err)
+	}
 
 	// Show version
 	if *version {
@@ -31,7 +36,7 @@ func main() {
 
 	// Handle update
 	if *update {
-		if err := updater.CheckAndUpdate(); err != nil {
+		if err := updater.CheckAndUpdateForService(*serviceName); err != nil {
 			log.Printf("Update failed: %v", err)
 			os.Exit(1)
 		}
@@ -51,14 +56,14 @@ func main() {
 
 	switch {
 	case *install:
-		err = service.InstallService(exePath)
+		err = service.InstallService(exePath, *serviceName)
 		if err != nil {
 			log.Fatalf("Failed to install service: %v", err)
 		}
 		fmt.Println("Service installed successfully")
 
 		// Start the service after installation
-		err = service.StartService()
+		err = service.StartService(*serviceName)
 		if err != nil {
 			log.Printf("Warning: Failed to start service: %v", err)
 			fmt.Println("You may need to start the service manually")
@@ -68,23 +73,23 @@ func main() {
 
 	case *uninstall:
 		// Try to stop service first
-		_ = service.StopService()
+		_ = service.StopService(*serviceName)
 
-		err = service.UninstallService()
+		err = service.UninstallService(*serviceName)
 		if err != nil {
 			log.Fatalf("Failed to uninstall service: %v", err)
 		}
 		fmt.Println("Service uninstalled successfully")
 
 	case *start:
-		err = service.StartService()
+		err = service.StartService(*serviceName)
 		if err != nil {
 			log.Fatalf("Failed to start service: %v", err)
 		}
 		fmt.Println("Service started")
 
 	case *stop:
-		err = service.StopService()
+		err = service.StopService(*serviceName)
 		if err != nil {
 			log.Fatalf("Failed to stop service: %v", err)
 		}
@@ -101,10 +106,10 @@ func main() {
 
 		if isService {
 			// Running as Windows service
-			service.RunService(false, app)
+			service.RunService(false, app, *serviceName)
 		} else if *debug {
 			// Running in debug mode
-			service.RunService(true, app)
+			service.RunService(true, app, *serviceName)
 		} else {
 			// Running in console mode
 			fmt.Println("Mekari E-Sign Service")
@@ -119,6 +124,7 @@ func main() {
 			fmt.Println("  -debug      Run in debug mode")
 			fmt.Println("  -update     Check for updates")
 			fmt.Println("  -version    Show version")
+			fmt.Println("  -service    Windows service name (default: MekariEsign, for multiple instances)")
 			fmt.Println()
 
 			app.Run()

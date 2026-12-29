@@ -102,6 +102,23 @@ Options:
   -debug      Jalankan dalam console/debug mode
   -update     Check dan apply updates dari GitHub
   -version    Tampilkan versi
+  -service    Nama Windows service (default: MekariEsign, untuk multi-instance)
+```
+
+### Multiple Instance (Folder & Nama Service Berbeda)
+
+Installer hanya mendaftarkan service default `MekariEsign`. Untuk instance tambahan, extract ZIP portable ke folder terpisah (masing-masing punya `config.yml` dan `data\mekari_esign.db` sendiri), lalu install dengan `-service <Nama>`:
+
+```cmd
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -install -service MekariEsignCabang2
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -stop -service MekariEsignCabang2
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -uninstall -service MekariEsignCabang2
+```
+
+Nama service boleh berisi huruf, angka, `_`, `.`, `-` (maks. 80 karakter). Jika ingin auto-update untuk instance tersebut:
+
+```cmd
+schtasks /create /tn "MekariEsignUpdater_MekariEsignCabang2" /tr "\"C:\Apps\MekariEsignCabang2\mekari-esign.exe\" -update -service MekariEsignCabang2" /sc daily /st 03:00 /f
 ```
 
 ## 🗂️ Struktur Instalasi

@@ -180,6 +180,31 @@ mekari-esign.exe -update
 mekari-esign.exe -version
 ```
 
+### Multiple Instances (Different Folders & Service Names)
+
+Each copy of `mekari-esign.exe` in its own folder loads its own `config.yml` and SQLite database (`data\mekari_esign.db`), because the service changes the working directory to the executable's folder. To run more than one instance, give each a unique Windows service name with `-service` (letters, digits, `_`, `.`, `-`; max 80 chars):
+
+```cmd
+:: 1. Extract mekari-esign-windows-amd64.zip into a second folder
+::    e.g. C:\Apps\MekariEsignCabang2\  (edit its config.yml, e.g. app.port: 8081)
+
+:: 2. Install the second service as Administrator
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -install -service MekariEsignCabang2
+
+:: 3. Control that instance
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -start -service MekariEsignCabang2
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -stop -service MekariEsignCabang2
+"C:\Apps\MekariEsignCabang2\mekari-esign.exe" -uninstall -service MekariEsignCabang2
+```
+
+The Display Name in `services.msc` becomes `Mekari E-Sign Service (MekariEsignCabang2)`, and the event log source uses the same service name. Note that the Inno Setup installer registers the default `MekariEsign` service; for extra instances use the portable ZIP rather than running the installer twice.
+
+If you want auto-updates for an extra instance, create a separate scheduled task for it:
+
+```cmd
+schtasks /create /tn "MekariEsignUpdater_MekariEsignCabang2" /tr "\"C:\Apps\MekariEsignCabang2\mekari-esign.exe\" -update -service MekariEsignCabang2" /sc daily /st 03:00 /f
+```
+
 ### Auto-Update
 
 The service automatically checks for updates daily from GitHub Releases. To manually trigger an update:
@@ -233,7 +258,7 @@ On Windows with PowerShell:
 ```
 
 Requirements:
-- Go 1.23+
+- Go 1.24+
 - PowerShell 5.1+
 - [Inno Setup 6](https://jrsoftware.org/isinfo.php) (for installer)
 

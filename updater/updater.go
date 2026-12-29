@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -18,6 +19,11 @@ import (
 
 // Version is set during build via ldflags
 var Version = "dev"
+
+// DefaultServiceName is the Windows service name used by the standard installer.
+const DefaultServiceName = "MekariEsign"
+
+var serviceNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,80}$`)
 
 // GitHubConfig holds GitHub repository configuration
 type GitHubConfig struct {
@@ -216,8 +222,21 @@ func (u *Updater) VerifyChecksum(filePath, expectedChecksum string) error {
 	return nil
 }
 
-// ApplyUpdate extracts and applies the update
+// ApplyUpdate extracts and applies the update for the default service name.
 func (u *Updater) ApplyUpdate(zipPath string) error {
+	return u.ApplyUpdateForService(zipPath, DefaultServiceName)
+}
+
+// ApplyUpdateForService extracts and applies the update, restarting only the
+// given Windows service instance so multiple instances do not interfere.
+func (u *Updater) ApplyUpdateForService(zipPath, serviceName string) error {
+	if serviceName == "" {
+		serviceName = DefaultServiceName
+	}
+	if !serviceNamePattern.MatchString(serviceName) {
+		return fmt.Errorf("invalid service name %q", serviceName)
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return err
@@ -263,25 +282,7 @@ func (u *Updater) ApplyUpdate(zipPath string) error {
 		}
 	}
 
-	script := fmt.Sprintf(`@echo off
-echo Applying Mekari E-Sign update...
-timeout /t 3 /nobreak > nul
-
-echo Stopping service...
-net stop MekariEsign 2>nul
-
-echo Backing up current version...
-if exist "%s" move /y "%s" "%s"
-
-echo Installing new version...
-copy /y "%s" "%s"
-
-echo Starting service...
-net start MekariEsign
-
-echo Update complete!
-del "%%~f0"
-`, exePath, exePath, backupExe, newExe, exePath)
+	script := buildUpdateScript(serviceName, exePath, backupExe, newExe)
 
 	if err := os.WriteFile(updateScript, []byte(script), 0755); err != nil {
 		return err
@@ -293,8 +294,38 @@ del "%%~f0"
 	return nil
 }
 
-// CheckAndUpdate performs a full update check and apply cycle
+// buildUpdateScript generates the Windows batch script that swaps the executable
+// and restarts only the targeted service instance.
+func buildUpdateScript(serviceName, exePath, backupExe, newExe string) string {
+	return fmt.Sprintf(`@echo off
+echo Applying Mekari E-Sign update...
+timeout /t 3 /nobreak > nul
+
+echo Stopping service...
+net stop %s 2>nul
+
+echo Backing up current version...
+if exist "%s" move /y "%s" "%s"
+
+echo Installing new version...
+copy /y "%s" "%s"
+
+echo Starting service...
+net start %s
+
+echo Update complete!
+del "%%~f0"
+`, serviceName, exePath, exePath, backupExe, newExe, exePath, serviceName)
+}
+
+// CheckAndUpdate performs a full update check and apply cycle for the default service.
 func CheckAndUpdate() error {
+	return CheckAndUpdateForService(DefaultServiceName)
+}
+
+// CheckAndUpdateForService performs a full update check and apply cycle for a
+// specific Windows service instance.
+func CheckAndUpdateForService(serviceName string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -334,7 +365,7 @@ func CheckAndUpdate() error {
 	fmt.Println()
 
 	fmt.Println("Applying update...")
-	if err := updater.ApplyUpdate(zipPath); err != nil {
+	if err := updater.ApplyUpdateForService(zipPath, serviceName); err != nil {
 		return err
 	}
 
