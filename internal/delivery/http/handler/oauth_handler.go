@@ -244,7 +244,7 @@ type ExchangeCodeRequest struct {
 
 // ExchangeCode godoc
 // @Summary Exchange authorization code for access token
-// @Description Exchange OAuth authorization code for access and refresh tokens, stores them in Redis
+// @Description Exchange OAuth authorization code for access and refresh tokens, stores them in SQLite
 // @Tags oauth
 // @Accept json
 // @Produce json

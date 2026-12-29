@@ -14,15 +14,15 @@ import (
 	"mekari-esign/internal/domain/entity"
 	"mekari-esign/internal/domain/repository"
 	"mekari-esign/internal/infrastructure/nav"
-	"mekari-esign/internal/infrastructure/redis"
+	"mekari-esign/internal/infrastructure/kv"
 )
 
 const (
-	// Redis key prefix for document tracking
+	// SQLite KV key prefix for document tracking
 	documentKeyPrefix = "mekari:document:"
-	// Redis key prefix for NAV setup cache (by entry_no)
+	// SQLite KV key prefix for NAV setup cache (by entry_no)
 	navSetupPrefix = "mekari:nav_setup:"
-	// Redis key prefix for entry_no cache (by document_id)
+	// SQLite KV key prefix for entry_no cache (by document_id)
 	entryNoKeyPrefix = "mekari:entry_no:"
 )
 
@@ -54,7 +54,7 @@ type EsignUsecase interface {
 	GlobalRequestSign(ctx context.Context, req *entity.GlobalSignRequest) (*entity.GlobalSignResult, error)
 	// SyncDocumentStatusBatch accepts NAV entry numbers and refreshes each document in the background.
 	SyncDocumentStatusBatch(entryNos []int)
-	// GetDocumentMapping retrieves email and invoice number by document ID from Redis
+	// GetDocumentMapping retrieves email and invoice number by document ID from SQLite KV
 	GetDocumentMapping(ctx context.Context, documentID string) (*DocumentMapping, error)
 }
 
@@ -63,18 +63,18 @@ type esignUsecase struct {
 	repo         repository.EsignRepository
 	oauthUsecase OAuthUsecase
 	navClient    *nav.Client
-	redisClient  *redis.RedisClient
+	kvStore  *kv.Store
 	logger       *zap.Logger
 	wbUsecase    WebhookUsecase
 }
 
-func NewEsignUsecase(cfg *config.Config, repo repository.EsignRepository, oauthUsecase OAuthUsecase, navClient *nav.Client, redisClient *redis.RedisClient, logger *zap.Logger, webhook WebhookUsecase) EsignUsecase {
+func NewEsignUsecase(cfg *config.Config, repo repository.EsignRepository, oauthUsecase OAuthUsecase, navClient *nav.Client, kvStore *kv.Store, logger *zap.Logger, webhook WebhookUsecase) EsignUsecase {
 	return &esignUsecase{
 		config:       cfg,
 		repo:         repo,
 		oauthUsecase: oauthUsecase,
 		navClient:    navClient,
-		redisClient:  redisClient,
+		kvStore:  kvStore,
 		logger:       logger,
 		wbUsecase:    webhook,
 	}
@@ -248,7 +248,7 @@ func (u *esignUsecase) GlobalRequestSign(ctx context.Context, req *entity.Global
 		zap.String("status", response.Data.Attributes.Status),
 	)
 
-	// Save document mapping to Redis so status sync can continue the document
+	// Save document mapping to SQLite KV so status sync can continue the document
 	u.saveDocumentAndEntryNoToCache(ctx, req, response, entryNo)
 
 	return &entity.GlobalSignResult{
@@ -272,8 +272,8 @@ func (u *esignUsecase) saveDocumentAndEntryNoToCache(ctx context.Context, req *e
 		StampInline:      req.Stamping && req.StampPositions != nil,
 		ActiveDocumentID: response.Data.ID,
 	}
-	if err := saveDocumentMapping(ctx, u.redisClient, &mapping); err != nil {
-		u.logger.Warn("Failed to save document mapping to Redis",
+	if err := saveDocumentMapping(ctx, u.kvStore, &mapping); err != nil {
+		u.logger.Warn("Failed to save document mapping to SQLite KV",
 			zap.String("document_id", response.Data.ID),
 			zap.String("email", req.Email),
 			zap.String("invoice_number", req.InvoiceNumber),
@@ -282,7 +282,7 @@ func (u *esignUsecase) saveDocumentAndEntryNoToCache(ctx context.Context, req *e
 		return
 	}
 
-	u.logger.Info("Document mapping saved to Redis",
+	u.logger.Info("Document mapping saved to SQLite KV",
 		zap.String("document_id", response.Data.ID),
 		zap.String("email", req.Email),
 		zap.String("invoice_number", req.InvoiceNumber),
@@ -328,11 +328,11 @@ func (u *esignUsecase) runStatusSync(entryNos []int) {
 }
 
 func (u *esignUsecase) stampingProcess(ctx context.Context, req *entity.GlobalSignRequest, entryNo int) (*entity.GlobalSignResult, error) {
-	// Get document mapping from Redis using document ID
+	// Get document mapping from SQLite KV using document ID
 	byEntryNoKey := entryNoKeyPrefix + strconv.Itoa(entryNo)
-	mappingData, err := u.redisClient.Get(ctx, byEntryNoKey)
+	mappingData, err := u.kvStore.Get(ctx, byEntryNoKey)
 	if err != nil || mappingData == "" {
-		u.logger.Error("Failed to get initial entry no mapping from Redis",
+		u.logger.Error("Failed to get initial entry no mapping from SQLite KV",
 			zap.Int("entry_no", entryNo),
 			zap.Error(err),
 		)
@@ -369,11 +369,11 @@ func (u *esignUsecase) stampingProcess(ctx context.Context, req *entity.GlobalSi
 	}, nil
 }
 
-// GetDocumentMapping retrieves email and invoice number by document ID from Redis
+// GetDocumentMapping retrieves email and invoice number by document ID from SQLite KV
 func (u *esignUsecase) GetDocumentMapping(ctx context.Context, documentID string) (*DocumentMapping, error) {
 	documentKey := documentKeyPrefix + documentID
 
-	data, err := u.redisClient.Get(ctx, documentKey)
+	data, err := u.kvStore.Get(ctx, documentKey)
 	if err != nil {
 		return nil, fmt.Errorf("document not found: %w", err)
 	}
@@ -387,12 +387,12 @@ func (u *esignUsecase) GetDocumentMapping(ctx context.Context, documentID string
 	return &mapping, nil
 }
 
-// fetchAndCacheNAVSetup fetches NAV setup and caches it to Redis by entry_no
+// fetchAndCacheNAVSetup fetches NAV setup and caches it to SQLite KV by entry_no
 func (u *esignUsecase) fetchAndCacheNAVSetup(ctx context.Context, entryNo int) error {
 	cacheKey := navSetupPrefix + strconv.Itoa(entryNo)
 
 	// Check if already cached
-	cached, err := u.redisClient.Get(ctx, cacheKey)
+	cached, err := u.kvStore.Get(ctx, cacheKey)
 	if err == nil && cached != "" {
 		u.logger.Debug("NAV setup already cached", zap.Int("entry_no", entryNo))
 		return nil
@@ -409,7 +409,7 @@ func (u *esignUsecase) fetchAndCacheNAVSetup(ctx context.Context, entryNo int) e
 
 	// Cache the setup (no expiration - permanent for this entry_no)
 	setupJSON, _ := json.Marshal(setup)
-	if err := u.redisClient.Set(ctx, cacheKey, string(setupJSON), 0); err != nil {
+	if err := u.kvStore.Set(ctx, cacheKey, string(setupJSON), 0); err != nil {
 		return fmt.Errorf("failed to cache NAV setup: %w", err)
 	}
 

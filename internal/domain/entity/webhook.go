@@ -43,7 +43,7 @@ type WebhookSigner struct {
 	Passcode   *string `json:"passcode"`
 }
 
-// DocumentInfo represents the document info stored in Redis
+// DocumentInfo represents the document info stored in SQLite KV
 type DocumentInfo struct {
 	DocumentID     string    `json:"document_id"`
 	Email          string    `json:"email"`

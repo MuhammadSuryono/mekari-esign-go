@@ -11,7 +11,7 @@ import (
 
 	"mekari-esign/internal/domain/entity"
 	"mekari-esign/internal/infrastructure/httpclient"
-	"mekari-esign/internal/infrastructure/redis"
+	"mekari-esign/internal/infrastructure/kv"
 )
 
 const (
@@ -56,7 +56,7 @@ func documentStatusActionFor(stage, signingStatus, stampingStatus string, deferr
 	return action
 }
 
-func saveDocumentMapping(ctx context.Context, redisClient *redis.RedisClient, mapping *DocumentMapping) error {
+func saveDocumentMapping(ctx context.Context, kvStore *kv.Store, mapping *DocumentMapping) error {
 	if mapping.ActiveDocumentID == "" {
 		mapping.ActiveDocumentID = mapping.DocumentID
 	}
@@ -68,17 +68,17 @@ func saveDocumentMapping(ctx context.Context, redisClient *redis.RedisClient, ma
 	value := string(raw)
 
 	if mapping.EntryNo != 0 {
-		if err := redisClient.Set(ctx, entryNoKeyPrefix+strconv.Itoa(mapping.EntryNo), value, 0); err != nil {
+		if err := kvStore.Set(ctx, entryNoKeyPrefix+strconv.Itoa(mapping.EntryNo), value, 0); err != nil {
 			return fmt.Errorf("failed to save entry mapping: %w", err)
 		}
 	}
 	if mapping.DocumentID != "" {
-		if err := redisClient.Set(ctx, documentKeyPrefix+mapping.DocumentID, value, 0); err != nil {
+		if err := kvStore.Set(ctx, documentKeyPrefix+mapping.DocumentID, value, 0); err != nil {
 			return fmt.Errorf("failed to save document mapping: %w", err)
 		}
 	}
 	if mapping.ActiveDocumentID != "" && mapping.ActiveDocumentID != mapping.DocumentID {
-		if err := redisClient.Set(ctx, documentKeyPrefix+mapping.ActiveDocumentID, value, 0); err != nil {
+		if err := kvStore.Set(ctx, documentKeyPrefix+mapping.ActiveDocumentID, value, 0); err != nil {
 			return fmt.Errorf("failed to save active document mapping: %w", err)
 		}
 	}
@@ -124,7 +124,7 @@ func (u *webhookUsecase) ProcessDocumentStatus(ctx context.Context, entryNo int)
 }
 
 func (u *webhookUsecase) loadMappingByEntry(ctx context.Context, entryNo int) (*DocumentMapping, error) {
-	data, err := u.redisClient.Get(ctx, entryNoKeyPrefix+strconv.Itoa(entryNo))
+	data, err := u.kvStore.Get(ctx, entryNoKeyPrefix+strconv.Itoa(entryNo))
 	if err != nil || data == "" {
 		return nil, fmt.Errorf("document mapping not found for entry %d", entryNo)
 	}
@@ -160,7 +160,7 @@ func (u *webhookUsecase) applyDocumentStatus(ctx context.Context, mapping *Docum
 		return fmt.Errorf("failed to marshal document info: %w", err)
 	}
 	docInfoKey := documentInfoKeyPrefix + documentID
-	if err := u.redisClient.Set(ctx, docInfoKey, string(docInfoJSON), 0); err != nil {
+	if err := u.kvStore.Set(ctx, docInfoKey, string(docInfoJSON), 0); err != nil {
 		return fmt.Errorf("failed to save document info: %w", err)
 	}
 
@@ -173,7 +173,7 @@ func (u *webhookUsecase) applyDocumentStatus(ctx context.Context, mapping *Docum
 	}
 
 	lockKey := statusLockKeyPrefix + strconv.Itoa(mapping.EntryNo)
-	locked, err := u.redisClient.SetNX(ctx, lockKey, "1", statusLockTTL)
+	locked, err := u.kvStore.SetNX(ctx, lockKey, "1", statusLockTTL)
 	if err != nil {
 		return fmt.Errorf("failed to acquire status lock: %w", err)
 	}
@@ -187,7 +187,7 @@ func (u *webhookUsecase) applyDocumentStatus(ctx context.Context, mapping *Docum
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := u.redisClient.Del(unlockCtx, lockKey); err != nil {
+		if err := u.kvStore.Del(unlockCtx, lockKey); err != nil {
 			u.logger.Warn("Failed to release status lock",
 				zap.Int("entry_no", mapping.EntryNo),
 				zap.Error(err),
@@ -270,7 +270,7 @@ func (u *webhookUsecase) saveSignedDocument(ctx context.Context, mapping *Docume
 			)
 		} else {
 			mapping.Stage = stageSignedSaved
-			if err := saveDocumentMapping(ctx, u.redisClient, mapping); err != nil {
+			if err := saveDocumentMapping(ctx, u.kvStore, mapping); err != nil {
 				u.logger.Error("Failed to save signed_saved stage",
 					zap.Int("entry_no", mapping.EntryNo),
 					zap.Error(err),
@@ -317,12 +317,12 @@ func (u *webhookUsecase) saveFinishedDocument(ctx context.Context, mapping *Docu
 	}
 
 	mapping.Stage = stageFinished
-	if err := saveDocumentMapping(ctx, u.redisClient, mapping); err != nil {
+	if err := saveDocumentMapping(ctx, u.kvStore, mapping); err != nil {
 		return fmt.Errorf("failed to save finished stage: %w", err)
 	}
 
-	if err := u.redisClient.Del(ctx, documentInfoKeyPrefix+documentID); err != nil {
-		u.logger.Error("Failed to delete document info from Redis", zap.Error(err))
+	if err := u.kvStore.Del(ctx, documentInfoKeyPrefix+documentID); err != nil {
+		u.logger.Error("Failed to delete document info from SQLite KV", zap.Error(err))
 	}
 
 	u.logger.Info("Stamped document saved to finish folder",

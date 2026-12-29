@@ -13,7 +13,7 @@ import (
 	"mekari-esign/internal/domain/repository"
 	"mekari-esign/internal/infrastructure/document"
 	"mekari-esign/internal/infrastructure/httpclient"
-	"mekari-esign/internal/infrastructure/redis"
+	"mekari-esign/internal/infrastructure/kv"
 )
 
 const (
@@ -24,25 +24,25 @@ type esignRepository struct {
 	config      *config.Config
 	client      httpclient.HTTPClient
 	docService  document.DocumentService
-	redisClient *redis.RedisClient
+	kvStore *kv.Store
 	logger      *zap.Logger
 }
 
-func NewEsignRepository(cfg *config.Config, client httpclient.HTTPClient, docService document.DocumentService, redisClient *redis.RedisClient, logger *zap.Logger) repository.EsignRepository {
+func NewEsignRepository(cfg *config.Config, client httpclient.HTTPClient, docService document.DocumentService, kvStore *kv.Store, logger *zap.Logger) repository.EsignRepository {
 	return &esignRepository{
 		config:      cfg,
 		client:      client,
 		docService:  docService,
-		redisClient: redisClient,
+		kvStore: kvStore,
 		logger:      logger,
 	}
 }
 
-// getNAVSetup gets NAV setup from Redis cache
+// getNAVSetup gets NAV setup from SQLite KV cache
 func (r *esignRepository) getNAVSetup(ctx context.Context, entryNo int) *entity.NAVSetup {
 	cacheKey := navSetupPrefix + strconv.Itoa(entryNo)
 
-	cached, err := r.redisClient.Get(ctx, cacheKey)
+	cached, err := r.kvStore.Get(ctx, cacheKey)
 	if err != nil || cached == "" {
 		return nil
 	}

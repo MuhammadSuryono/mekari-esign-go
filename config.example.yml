@@ -18,19 +18,8 @@ mekari:
     client_secret: "YOUR_HMAC_CLIENT_SECRET"
 
 database:
-  driver: "postgres"
-  host: "localhost"
-  port: 5432
-  user: "postgres"
-  password: "your_password"
-  dbname: "mekari_esign"
-  sslmode: "disable"
-
-redis:
-  host: "localhost"
-  port: 6379
-  password: ""
-  db: 0
+  driver: "sqlite"
+  path: "./data/mekari_esign.db"
 
 oauth:
   refresh_token_age_days: 30

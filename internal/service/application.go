@@ -13,10 +13,10 @@ import (
 	"mekari-esign/internal/infrastructure/database"
 	"mekari-esign/internal/infrastructure/document"
 	"mekari-esign/internal/infrastructure/httpclient"
+	"mekari-esign/internal/infrastructure/kv"
 	"mekari-esign/internal/infrastructure/logger"
 	"mekari-esign/internal/infrastructure/nav"
 	"mekari-esign/internal/infrastructure/oauth2"
-	"mekari-esign/internal/infrastructure/redis"
 	"mekari-esign/internal/infrastructure/repository"
 	"mekari-esign/internal/server"
 	"mekari-esign/internal/usecase"
@@ -52,7 +52,7 @@ func (a *Application) Run() {
 		// Infrastructure
 		logger.Module,
 		database.Module,
-		redis.Module,
+		kv.Module,
 		oauth2.Module,
 		document.Module,
 		httpclient.Module,

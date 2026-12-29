@@ -1,4 +1,4 @@
-; Mekari E-Sign Service Installer
+; Mekari E-Sign Service Installer (SQLite-only)
 ; Inno Setup Script
 ; Download Inno Setup from: https://jrsoftware.org/isinfo.php
 
@@ -52,35 +52,18 @@ Name: "compact"; Description: "Compact installation (service only)"
 Name: "custom"; Description: "Custom installation"; Flags: iscustom
 
 [Components]
-Name: "main"; Description: "Mekari E-Sign Service"; Types: full compact custom; Flags: fixed
-Name: "redis"; Description: "Redis Server (embedded)"; Types: full
-Name: "postgres"; Description: "PostgreSQL Server (embedded)"; Types: full
-Name: "tools"; Description: "Management Tools"; Types: full
+Name: "main"; Description: "Mekari E-Sign Service (with embedded SQLite database)"; Types: full compact custom; Flags: fixed
 
 [Files]
-; Main application
+; Main application (includes pure-Go SQLite driver; no PostgreSQL/Redis/NSSM needed)
 Source: "..\..\bin\windows\mekari-esign.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: main
 
 ; Configuration file (only copy if doesn't exist)
 Source: "..\..\config.example.yml"; DestDir: "{app}"; DestName: "config.yml"; Flags: onlyifdoesntexist; Components: main
 
-; Redis Portable
-Source: "..\..\embedded\redis-win\*"; DestDir: "{app}\redis"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: redis
-
-; PostgreSQL Portable  
-Source: "..\..\embedded\pgsql-portable\*"; DestDir: "{app}\pgsql"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: postgres
-
-; NSSM (Non-Sucking Service Manager)
-Source: "..\..\tools\nssm.exe"; DestDir: "{app}\tools"; Flags: ignoreversion; Components: redis postgres
-
-; Helper scripts
-Source: "..\..\installer\scripts\*"; DestDir: "{app}\scripts"; Flags: ignoreversion; Components: main
-
 [Dirs]
-; Create data directories
+; Create data and working directories
 Name: "{app}\data"; Components: main
-Name: "{app}\data\postgres"; Components: postgres
-Name: "{app}\data\redis"; Components: redis
 Name: "{app}\logs"; Components: main
 Name: "{app}\documents"; Components: main
 Name: "{app}\documents\ready"; Components: main
@@ -101,28 +84,7 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 [Run]
 ; Post-installation tasks
 
-; Initialize PostgreSQL database (if component selected)
-Filename: "{app}\scripts\init-postgres.bat"; Parameters: """{app}"""; StatusMsg: "Initializing PostgreSQL database..."; Flags: runhidden waituntilterminated; Components: postgres
-
-; Install Redis service (if component selected)
-Filename: "{app}\scripts\install-redis-service.bat"; Parameters: """{app}"""; StatusMsg: "Installing Redis service..."; Flags: runhidden waituntilterminated; Components: redis
-
-; Install PostgreSQL service (if component selected)
-Filename: "{app}\scripts\install-postgres-service.bat"; Parameters: """{app}"""; StatusMsg: "Installing PostgreSQL service..."; Flags: runhidden waituntilterminated; Components: postgres
-
-; Start Redis service
-Filename: "net.exe"; Parameters: "start MekariRedis"; StatusMsg: "Starting Redis..."; Flags: runhidden waituntilterminated; Components: redis
-
-; Start PostgreSQL service
-Filename: "net.exe"; Parameters: "start MekariPostgres"; StatusMsg: "Starting PostgreSQL..."; Flags: runhidden waituntilterminated; Components: postgres
-
-; Wait for databases to start
-Filename: "timeout.exe"; Parameters: "/t 5 /nobreak"; StatusMsg: "Waiting for databases..."; Flags: runhidden waituntilterminated; Components: postgres
-
-; Create database
-Filename: "{app}\scripts\create-database.bat"; Parameters: """{app}"""; StatusMsg: "Creating application database..."; Flags: runhidden waituntilterminated; Components: postgres
-
-; Install main service
+; Install main Windows service (database is created automatically on first start)
 Filename: "{app}\{#MyAppExeName}"; Parameters: "-install"; StatusMsg: "Installing Mekari E-Sign service..."; Flags: runhidden waituntilterminated; Components: main
 
 ; Schedule auto-update task
@@ -138,50 +100,22 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "-start"; Description: "Start ser
 ; Stop and uninstall services in reverse order
 Filename: "{app}\{#MyAppExeName}"; Parameters: "-stop"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Parameters: "-uninstall"; Flags: runhidden waituntilterminated
-Filename: "net.exe"; Parameters: "stop MekariPostgres"; Flags: runhidden waituntilterminated
-Filename: "net.exe"; Parameters: "stop MekariRedis"; Flags: runhidden waituntilterminated
-Filename: "{app}\tools\nssm.exe"; Parameters: "remove MekariPostgres confirm"; Flags: runhidden waituntilterminated
-Filename: "{app}\tools\nssm.exe"; Parameters: "remove MekariRedis confirm"; Flags: runhidden waituntilterminated
 ; Remove scheduled task
 Filename: "schtasks.exe"; Parameters: "/delete /tn ""MekariEsignUpdater"" /f"; Flags: runhidden waituntilterminated
 
-[UninstallDelete]
-Type: filesandordirs; Name: "{app}\logs"
-Type: filesandordirs; Name: "{app}\.backup"
-Type: dirifempty; Name: "{app}\data"
-
 [Code]
 var
-  ConfigPage: TInputQueryWizardPage;
   PortPage: TInputQueryWizardPage;
 
 procedure InitializeWizard;
 begin
-  // Database configuration page
-  ConfigPage := CreateInputQueryPage(wpSelectComponents,
-    'Database Configuration',
-    'Configure database settings',
-    'Please enter the database configuration. You can change these later in config.yml');
-  ConfigPage.Add('PostgreSQL Password:', False);
-  ConfigPage.Add('Redis Password (optional):', True);
-  ConfigPage.Values[0] := 'postgres123';
-  ConfigPage.Values[1] := '';
-
-  // Port configuration page
-  PortPage := CreateInputQueryPage(ConfigPage.ID,
+  // Service configuration page
+  PortPage := CreateInputQueryPage(wpSelectDir,
     'Service Configuration',
     'Configure service port',
     'Enter the port number for the E-Sign service:');
   PortPage.Add('HTTP Port:', False);
   PortPage.Values[0] := '8080';
-end;
-
-function ShouldSkipPage(PageID: Integer): Boolean;
-begin
-  Result := False;
-  // Skip database config if postgres not selected
-  if PageID = ConfigPage.ID then
-    Result := not WizardIsComponentSelected('postgres');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -190,34 +124,21 @@ var
   Lines: TArrayOfString;
   I: Integer;
   AppPort: String;
-  PgPassword: String;
 begin
   if CurStep = ssPostInstall then
   begin
     // Update configuration file with user-provided values
     ConfigFile := ExpandConstant('{app}\config.yml');
-    
+
     if LoadStringsFromFile(ConfigFile, Lines) then
     begin
       AppPort := PortPage.Values[0];
-      if WizardIsComponentSelected('postgres') then
-        PgPassword := ConfigPage.Values[0]
-      else
-        PgPassword := '';
-      
-      // Update values in config
       for I := 0 to GetArrayLength(Lines) - 1 do
       begin
-        // Update port
         if (AppPort <> '') and (Pos('port: 8080', Lines[I]) > 0) then
           Lines[I] := '  port: ' + AppPort;
-        
-        // Update PostgreSQL password  
-        if (PgPassword <> '') and (Pos('password: "your_password"', Lines[I]) > 0) then
-          Lines[I] := '  password: "' + PgPassword + '"';
       end;
-      
-      // Save back to file
+
       SaveStringsToFile(ConfigFile, Lines, False);
     end;
   end;
@@ -228,11 +149,8 @@ var
   ResultCode: Integer;
 begin
   Result := '';
-  // Stop existing services before upgrading
+  // Stop existing service before upgrading
   Exec(ExpandConstant('{sys}\net.exe'), 'stop MekariEsign', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\net.exe'), 'stop MekariRedis', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\net.exe'), 'stop MekariPostgres', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  // Wait a bit for services to stop
   Sleep(2000);
 end;
 
@@ -246,4 +164,3 @@ begin
     Result := False;
   end;
 end;
-

@@ -13,12 +13,6 @@ import (
 
 	"mekari-esign/internal/config"
 	"mekari-esign/internal/domain/repository"
-	"mekari-esign/internal/infrastructure/redis"
-)
-
-const (
-	accessTokenKeyPrefix  = "mekari:access_token:"
-	refreshTokenKeyPrefix = "mekari:refresh_token:"
 )
 
 // TokenResponse represents the OAuth2 token response from Mekari
@@ -29,33 +23,31 @@ type TokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
-// TokenService handles OAuth2 token operations
+// TokenService handles OAuth2 token operations backed by the SQLite oauth_tokens table.
 type TokenService interface {
 	// ExchangeCode exchanges authorization code for access token
 	ExchangeCode(ctx context.Context, email, code string) (*TokenResponse, error)
 
-	// GetAccessToken retrieves access token from Redis, refreshes if expired
+	// GetAccessToken retrieves a valid access token from the database, refreshes if expired
 	GetAccessToken(ctx context.Context, email string) (string, error)
 
-	// RefreshToken refreshes the access token using refresh token
+	// RefreshToken refreshes the access token using the stored refresh token
 	RefreshToken(ctx context.Context, email string) (*TokenResponse, error)
 
-	// InvalidateTokens removes tokens from Redis (for logout or re-auth)
+	// InvalidateTokens removes tokens from the database (for logout or re-auth)
 	InvalidateTokens(ctx context.Context, email string) error
 }
 
 type tokenService struct {
 	config    *config.Config
-	redis     *redis.RedisClient
 	oauthRepo repository.OAuthRepository
 	logger    *zap.Logger
 	client    *http.Client
 }
 
-func NewTokenService(cfg *config.Config, redisClient *redis.RedisClient, oauthRepo repository.OAuthRepository, logger *zap.Logger) TokenService {
+func NewTokenService(cfg *config.Config, oauthRepo repository.OAuthRepository, logger *zap.Logger) TokenService {
 	return &tokenService{
 		config:    cfg,
-		redis:     redisClient,
 		oauthRepo: oauthRepo,
 		logger:    logger,
 		client: &http.Client{
@@ -64,12 +56,36 @@ func NewTokenService(cfg *config.Config, redisClient *redis.RedisClient, oauthRe
 	}
 }
 
+func (s *tokenService) refreshExpiresIn() int64 {
+	days := s.config.OAuth.RefreshTokenAgeDays
+	if days <= 0 {
+		days = 30
+	}
+	return int64(days) * 24 * 60 * 60
+}
+
+func (s *tokenService) storeTokens(ctx context.Context, email string, tokenResp *TokenResponse) error {
+	accessExpiresIn := int64(tokenResp.ExpiresIn) - 60 // safety margin
+	if accessExpiresIn < 0 {
+		accessExpiresIn = int64(tokenResp.ExpiresIn)
+	}
+	if err := s.oauthRepo.UpdateTokens(ctx, email, tokenResp.AccessToken, tokenResp.RefreshToken, tokenResp.TokenType, accessExpiresIn, s.refreshExpiresIn()); err != nil {
+		return fmt.Errorf("failed to store tokens: %w", err)
+	}
+
+	s.logger.Debug("Tokens stored in database",
+		zap.String("email", email),
+		zap.Int64("access_token_expiry_sec", accessExpiresIn),
+		zap.Int64("refresh_token_expiry_sec", s.refreshExpiresIn()),
+	)
+	return nil
+}
+
 func (s *tokenService) ExchangeCode(ctx context.Context, email, code string) (*TokenResponse, error) {
 	s.logger.Info("Exchanging authorization code for tokens",
 		zap.String("email", email),
 	)
 
-	// Build request body using OAuth2 credentials
 	reqBody := map[string]string{
 		"client_id":     s.config.Mekari.OAuth2.ClientID,
 		"client_secret": s.config.Mekari.OAuth2.ClientSecret,
@@ -82,9 +98,8 @@ func (s *tokenService) ExchangeCode(ctx context.Context, email, code string) (*T
 		return nil, fmt.Errorf("failed to exchange code: %w", err)
 	}
 
-	// Store tokens in Redis
 	if err := s.storeTokens(ctx, email, tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to store tokens: %w", err)
+		return nil, err
 	}
 
 	s.logger.Info("Successfully exchanged code for tokens",
@@ -96,17 +111,13 @@ func (s *tokenService) ExchangeCode(ctx context.Context, email, code string) (*T
 }
 
 func (s *tokenService) GetAccessToken(ctx context.Context, email string) (string, error) {
-	accessTokenKey := accessTokenKeyPrefix + email
-
-	// Try to get access token from Redis
-	accessToken, err := s.redis.Get(ctx, accessTokenKey)
-	if err == nil && accessToken != "" {
-		s.logger.Debug("Access token found in Redis", zap.String("email", email))
-		return accessToken, nil
+	oauthToken, err := s.oauthRepo.FindByEmail(ctx, email)
+	if err == nil && oauthToken != nil && oauthToken.AccessToken != "" && oauthToken.ExpiresAt.After(time.Now().UTC()) {
+		s.logger.Debug("Access token found in database", zap.String("email", email))
+		return oauthToken.AccessToken, nil
 	}
 
-	// Access token not found or expired, try to refresh
-	s.logger.Info("Access token not found, attempting to refresh",
+	s.logger.Info("Access token not found or expired, attempting to refresh",
 		zap.String("email", email),
 	)
 
@@ -115,23 +126,21 @@ func (s *tokenService) GetAccessToken(ctx context.Context, email string) (string
 		return tokenResp.AccessToken, nil
 	}
 
-	// Refresh token also failed, try to get code from database and exchange
 	s.logger.Info("Refresh token failed, attempting to exchange code",
 		zap.String("email", email),
 		zap.Error(err),
 	)
 
-	// Get OAuth code from database
-	oauthToken, err := s.oauthRepo.FindByEmail(ctx, email)
-	if err != nil {
-		return "", fmt.Errorf("no valid token or code found for email %s: %w", email, err)
+	if oauthToken == nil {
+		oauthToken, err = s.oauthRepo.FindByEmail(ctx, email)
+		if err != nil {
+			return "", fmt.Errorf("no valid token or code found for email %s: %w", email, err)
+		}
 	}
-
-	if oauthToken.Code == "" {
+	if oauthToken == nil || oauthToken.Code == "" {
 		return "", fmt.Errorf("no authorization code found for email %s, re-authorization required", email)
 	}
 
-	// Exchange code for new tokens
 	tokenResp, err = s.ExchangeCode(ctx, email, oauthToken.Code)
 	if err != nil {
 		return "", fmt.Errorf("failed to exchange code for new token: %w", err)
@@ -145,36 +154,36 @@ func (s *tokenService) GetAccessToken(ctx context.Context, email string) (string
 }
 
 func (s *tokenService) RefreshToken(ctx context.Context, email string) (*TokenResponse, error) {
-	refreshTokenKey := refreshTokenKeyPrefix + email
-
-	// Get refresh token from Redis
-	refreshToken, err := s.redis.Get(ctx, refreshTokenKey)
+	oauthToken, err := s.oauthRepo.FindByEmail(ctx, email)
 	if err != nil {
-		return nil, fmt.Errorf("refresh token not found, re-authorization required: %w", err)
+		return nil, fmt.Errorf("failed to read oauth token: %w", err)
+	}
+	if oauthToken == nil || oauthToken.RefreshToken == "" {
+		return nil, fmt.Errorf("refresh token not found, re-authorization required")
+	}
+	if !oauthToken.RefreshExpiresAt.IsZero() && !oauthToken.RefreshExpiresAt.After(time.Now().UTC()) {
+		_ = s.InvalidateTokens(ctx, email)
+		return nil, fmt.Errorf("refresh token expired, re-authorization required")
 	}
 
-	s.logger.Info("Refreshing access token",
-		zap.String("email", email),
-	)
+	s.logger.Info("Refreshing access token", zap.String("email", email))
 
-	// Build request body using OAuth2 credentials
 	reqBody := map[string]string{
 		"client_id":     s.config.Mekari.OAuth2.ClientID,
 		"client_secret": s.config.Mekari.OAuth2.ClientSecret,
 		"grant_type":    "refresh_token",
-		"refresh_token": refreshToken,
+		"refresh_token": oauthToken.RefreshToken,
 	}
 
 	tokenResp, err := s.requestToken(ctx, reqBody)
 	if err != nil {
 		// If refresh fails, invalidate tokens and require re-auth
-		s.InvalidateTokens(ctx, email)
+		_ = s.InvalidateTokens(ctx, email)
 		return nil, fmt.Errorf("failed to refresh token: %w", err)
 	}
 
-	// Store new tokens in Redis
 	if err := s.storeTokens(ctx, email, tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to store refreshed tokens: %w", err)
+		return nil, err
 	}
 
 	s.logger.Info("Successfully refreshed tokens",
@@ -186,10 +195,7 @@ func (s *tokenService) RefreshToken(ctx context.Context, email string) (*TokenRe
 }
 
 func (s *tokenService) InvalidateTokens(ctx context.Context, email string) error {
-	accessTokenKey := accessTokenKeyPrefix + email
-	refreshTokenKey := refreshTokenKeyPrefix + email
-
-	if err := s.redis.Del(ctx, accessTokenKey, refreshTokenKey); err != nil {
+	if err := s.oauthRepo.InvalidateTokens(ctx, email); err != nil {
 		return fmt.Errorf("failed to invalidate tokens: %w", err)
 	}
 
@@ -248,33 +254,4 @@ func (s *tokenService) requestToken(ctx context.Context, reqBody map[string]stri
 	}
 
 	return &tokenResp, nil
-}
-
-func (s *tokenService) storeTokens(ctx context.Context, email string, tokenResp *TokenResponse) error {
-	accessTokenKey := accessTokenKeyPrefix + email
-	refreshTokenKey := refreshTokenKeyPrefix + email
-
-	// Store access token with expiry (subtract 60 seconds for safety margin)
-	accessTokenExpiry := time.Duration(tokenResp.ExpiresIn-60) * time.Second
-	if accessTokenExpiry < 0 {
-		accessTokenExpiry = time.Duration(tokenResp.ExpiresIn) * time.Second
-	}
-
-	if err := s.redis.Set(ctx, accessTokenKey, tokenResp.AccessToken, accessTokenExpiry); err != nil {
-		return fmt.Errorf("failed to store access token: %w", err)
-	}
-
-	// Store refresh token with 22 days expiry
-	refreshTokenExpiry := time.Duration(s.config.OAuth.RefreshTokenAgeDays) * 24 * time.Hour
-	if err := s.redis.Set(ctx, refreshTokenKey, tokenResp.RefreshToken, refreshTokenExpiry); err != nil {
-		return fmt.Errorf("failed to store refresh token: %w", err)
-	}
-
-	s.logger.Debug("Tokens stored in Redis",
-		zap.String("email", email),
-		zap.Duration("access_token_expiry", accessTokenExpiry),
-		zap.Duration("refresh_token_expiry", refreshTokenExpiry),
-	)
-
-	return nil
 }

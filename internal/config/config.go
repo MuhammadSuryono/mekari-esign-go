@@ -17,7 +17,6 @@ type Config struct {
 	App      AppConfig      `mapstructure:"app"`
 	Mekari   MekariConfig   `mapstructure:"mekari"`
 	Database DatabaseConfig `mapstructure:"database"`
-	Redis    RedisConfig    `mapstructure:"redis"`
 	OAuth    OAuthConfig    `mapstructure:"oauth"`
 	Document DocumentConfig `mapstructure:"document"`
 	Logging  LoggingConfig  `mapstructure:"logging"`
@@ -80,20 +79,8 @@ func (m *MekariConfig) IsHMAC() bool {
 }
 
 type DatabaseConfig struct {
-	Driver   string `mapstructure:"driver"`
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	User     string `mapstructure:"user"`
-	Password string `mapstructure:"password"`
-	DBName   string `mapstructure:"dbname"`
-	SSLMode  string `mapstructure:"sslmode"`
-}
-
-type RedisConfig struct {
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	Password string `mapstructure:"password"`
-	DB       int    `mapstructure:"db"`
+	Driver string `mapstructure:"driver"`
+	Path   string `mapstructure:"path"`
 }
 
 type OAuthConfig struct {
@@ -148,6 +135,14 @@ func NewConfig() (*Config, error) {
 	// Default auth type to oauth2 if not specified
 	if cfg.Mekari.AuthType == "" {
 		cfg.Mekari.AuthType = AuthTypeOAuth2
+	}
+
+	// Default to SQLite with a local database file
+	if cfg.Database.Driver == "" {
+		cfg.Database.Driver = "sqlite"
+	}
+	if cfg.Database.Path == "" {
+		cfg.Database.Path = "./data/mekari_esign.db"
 	}
 
 	return &cfg, nil

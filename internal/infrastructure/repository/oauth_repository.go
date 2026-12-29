@@ -23,13 +23,14 @@ func NewOAuthRepository(db *database.Database) repository.OAuthRepository {
 
 func (r *oauthRepository) FindByEmail(ctx context.Context, email string) (*entity.OAuthToken, error) {
 	query := `
-		SELECT id, email, code, access_token, refresh_token, token_type, expires_at, created_at, updated_at
+		SELECT id, email, code, access_token, refresh_token, token_type, expires_at, refresh_expires_at, created_at, updated_at
 		FROM oauth_tokens
-		WHERE email = $1
+		WHERE email = ?
 	`
 
 	var token entity.OAuthToken
 	var expiresAt sql.NullTime
+	var refreshExpiresAt sql.NullTime
 
 	err := r.db.DB.QueryRowContext(ctx, query, email).Scan(
 		&token.ID,
@@ -39,6 +40,7 @@ func (r *oauthRepository) FindByEmail(ctx context.Context, email string) (*entit
 		&token.RefreshToken,
 		&token.TokenType,
 		&expiresAt,
+		&refreshExpiresAt,
 		&token.CreatedAt,
 		&token.UpdatedAt,
 	)
@@ -53,21 +55,23 @@ func (r *oauthRepository) FindByEmail(ctx context.Context, email string) (*entit
 	if expiresAt.Valid {
 		token.ExpiresAt = expiresAt.Time
 	}
+	if refreshExpiresAt.Valid {
+		token.RefreshExpiresAt = refreshExpiresAt.Time
+	}
 
 	return &token, nil
 }
 
 func (r *oauthRepository) SaveCode(ctx context.Context, email, code string) error {
-	// Upsert: Insert or update if exists (PostgreSQL syntax)
 	query := `
 		INSERT INTO oauth_tokens (email, code, updated_at)
-		VALUES ($1, $2, $3)
+		VALUES (?, ?, ?)
 		ON CONFLICT(email) DO UPDATE SET
-			code = EXCLUDED.code,
-			updated_at = EXCLUDED.updated_at
+			code = excluded.code,
+			updated_at = excluded.updated_at
 	`
 
-	_, err := r.db.DB.ExecContext(ctx, query, email, code, time.Now())
+	_, err := r.db.DB.ExecContext(ctx, query, email, code, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("failed to save oauth code: %w", err)
 	}
@@ -75,18 +79,39 @@ func (r *oauthRepository) SaveCode(ctx context.Context, email, code string) erro
 	return nil
 }
 
-func (r *oauthRepository) UpdateTokens(ctx context.Context, email, accessToken, refreshToken, tokenType string, expiresAt int64) error {
+func (r *oauthRepository) UpdateTokens(ctx context.Context, email, accessToken, refreshToken, tokenType string, accessExpiresIn, refreshExpiresIn int64) error {
+	now := time.Now().UTC()
 	query := `
 		UPDATE oauth_tokens
-		SET access_token = $1, refresh_token = $2, token_type = $3, expires_at = $4, updated_at = $5
-		WHERE email = $6
+		SET access_token = ?, refresh_token = ?, token_type = ?, expires_at = ?, refresh_expires_at = ?, updated_at = ?
+		WHERE email = ?
 	`
 
-	expiresTime := time.Now().Add(time.Duration(expiresAt) * time.Second)
-	_, err := r.db.DB.ExecContext(ctx, query, accessToken, refreshToken, tokenType, expiresTime, time.Now(), email)
+	_, err := r.db.DB.ExecContext(ctx, query,
+		accessToken,
+		refreshToken,
+		tokenType,
+		now.Add(time.Duration(accessExpiresIn)*time.Second),
+		now.Add(time.Duration(refreshExpiresIn)*time.Second),
+		now,
+		email,
+	)
 	if err != nil {
 		return fmt.Errorf("failed to update oauth tokens: %w", err)
 	}
 
+	return nil
+}
+
+func (r *oauthRepository) InvalidateTokens(ctx context.Context, email string) error {
+	query := `
+		UPDATE oauth_tokens
+		SET access_token = '', refresh_token = '', token_type = '', expires_at = NULL, refresh_expires_at = NULL, updated_at = ?
+		WHERE email = ?
+	`
+
+	if _, err := r.db.DB.ExecContext(ctx, query, time.Now().UTC(), email); err != nil {
+		return fmt.Errorf("failed to invalidate oauth tokens: %w", err)
+	}
 	return nil
 }

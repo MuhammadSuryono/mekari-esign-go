@@ -9,9 +9,9 @@ A Go application with clean architecture for integrating with Mekari eSign API u
 - ✅ Modular design with Uber FX
 - ✅ Configuration via YAML + Environment variables
 - ✅ Structured logging (Zap)
-- ✅ PostgreSQL & Redis support
+- ✅ Embedded SQLite database (no external database or cache service required)
 - ✅ **Windows Service** with auto-start
-- ✅ **Bundled installer** with Redis & PostgreSQL
+- ✅ **Bundled single-file installer**
 - ✅ **Auto-update** from GitHub Releases
 
 ## 🏗️ Architecture
@@ -29,8 +29,8 @@ This project follows Clean Architecture principles:
 │   │   ├── entity/                # Business entities
 │   │   └── repository/            # Repository interfaces
 │   ├── infrastructure/
-│   │   ├── database/              # PostgreSQL connection
-│   │   ├── redis/                 # Redis connection
+│   │   ├── database/              # SQLite connection & migrations
+│   │   ├── kv/                    # Key-value store backed by SQLite (mappings, cache, locks)
 │   │   ├── httpclient/            # HTTP client with HMAC/OAuth2
 │   │   ├── logger/                # Logging (Zap)
 │   │   └── repository/            # Repository implementations
@@ -55,8 +55,8 @@ This project follows Clean Architecture principles:
 - **Configuration**: [Viper](https://github.com/spf13/viper) - Configuration management
 - **Dependency Injection**: [Uber FX](https://github.com/uber-go/fx) - Modular DI container
 - **Logging**: [Zap](https://github.com/uber-go/zap) - Structured logging
-- **Database**: PostgreSQL
-- **Cache**: Redis
+- **Database**: [SQLite](https://modernc.org/sqlite) (pure Go, embedded in the executable)
+- **Cache / Locks / Document mapping**: SQLite `app_kv` table (no Redis needed)
 
 ---
 
@@ -64,9 +64,7 @@ This project follows Clean Architecture principles:
 
 ### Prerequisites
 
-- Go 1.23 or later
-- PostgreSQL (or use bundled installer on Windows)
-- Redis (or use bundled installer on Windows)
+- Go 1.24 or later
 - Make (optional)
 
 ### Installation (Development)
@@ -119,19 +117,8 @@ mekari:
     client_secret: "YOUR_HMAC_CLIENT_SECRET"
 
 database:
-  driver: "postgres"
-  host: "localhost"
-  port: 5432
-  user: "postgres"
-  password: "your_password"
-  dbname: "mekari_esign"
-  sslmode: "disable"
-
-redis:
-  host: "localhost"
-  port: 6379
-  password: ""
-  db: 0
+  driver: "sqlite"
+  path: "./data/mekari_esign.db"
 
 logging:
   level: "debug"
@@ -148,10 +135,11 @@ Download the latest installer from [GitHub Releases](https://github.com/muhammad
 
 The installer includes:
 - ✅ Mekari E-Sign Service (auto-start)
-- ✅ Redis (embedded)
-- ✅ PostgreSQL (embedded)
-- ✅ Management tools
+- ✅ Embedded SQLite database (created automatically at `data\mekari_esign.db`)
 - ✅ Scheduled auto-updates
+- ❌ No PostgreSQL, Redis, or NSSM services to install
+
+> **Upgrading from v1.2.0 or older:** older installers created `MekariPostgres` and `MekariRedis` Windows services. Stop/uninstall those services and remove the old installation folder before installing this version. The SQLite database starts empty — existing PostgreSQL/Redis data (OAuth tokens and API logs) is not migrated, so re-authorization may be required.
 
 ### Option 2: Manual Installation
 
@@ -350,30 +338,25 @@ Override configuration using environment variables:
 | `MEKARI_HMAC_CLIENT_ID` | HMAC Client ID |
 | `MEKARI_HMAC_CLIENT_SECRET` | HMAC Client Secret |
 | `MEKARI_BASE_URL` | Mekari API Base URL |
-| `DATABASE_HOST` | PostgreSQL host |
-| `DATABASE_PORT` | PostgreSQL port |
-| `DATABASE_USER` | PostgreSQL user |
-| `DATABASE_PASSWORD` | PostgreSQL password |
-| `REDIS_HOST` | Redis host |
-| `REDIS_PORT` | Redis port |
+| `DATABASE_DRIVER` | Database driver (sqlite) |
+| `DATABASE_PATH` | Path to SQLite database file |
 
 ---
 
 ## 📦 Releasing New Version
 
-1. Update version in your code
-2. Commit and push changes
-3. Create a tag:
+1. Commit and push changes to `dev` (GitHub Actions runs `go test ./...` on pushes and pull requests)
+2. Create and push a version tag:
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
-GitHub Actions will automatically:
-- Build Windows executable
-- Download Redis & PostgreSQL
-- Build Inno Setup installer
+GitHub Actions will automatically (for `v*.*.*` tags, after tests pass):
+- Build Windows executable (with embedded SQLite) and ZIP + SHA256
+- Build Inno Setup installer (no external database/cache downloads)
+- Build Linux executable and tarball + SHA256
 - Create GitHub Release with all assets
 
 ---
@@ -382,16 +365,10 @@ GitHub Actions will automatically:
 
 ```
 C:\Program Files\MekariEsign\
-├── mekari-esign.exe          # Main executable
+├── mekari-esign.exe          # Main executable (SQLite embedded)
 ├── config.yml                # Configuration
-├── redis\                    # Redis portable
-├── pgsql\                    # PostgreSQL portable
-├── tools\
-│   └── nssm.exe              # Service manager
-├── scripts\                  # Helper scripts
 ├── data\
-│   ├── postgres\             # PostgreSQL data
-│   └── redis\                # Redis data
+│   └── mekari_esign.db       # SQLite database (+ -wal / -shm)
 ├── documents\
 │   ├── ready\                # Documents ready to send
 │   ├── progress\             # Documents in progress
@@ -399,13 +376,13 @@ C:\Program Files\MekariEsign\
 └── logs\                     # Log files
 ```
 
+The SQLite database stores OAuth tokens, document mappings, status-sync locks, and API logs. Back up `data\mekari_esign.db` regularly (stop the service first, or copy the `.db` + `-wal` + `-shm` files together).
+
 ### Windows Services Created
 
 | Service Name | Display Name | Description |
 |--------------|--------------|-------------|
-| MekariEsign | Mekari E-Sign Service | Main application |
-| MekariRedis | Mekari Redis Server | Redis cache |
-| MekariPostgres | Mekari PostgreSQL Server | PostgreSQL database |
+| MekariEsign | Mekari E-Sign Service | Main application (SQLite embedded) |
 
 ---
 

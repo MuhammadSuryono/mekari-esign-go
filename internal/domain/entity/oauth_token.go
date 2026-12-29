@@ -10,8 +10,9 @@ type OAuthToken struct {
 	AccessToken  string    `json:"access_token,omitempty" db:"access_token"`
 	RefreshToken string    `json:"refresh_token,omitempty" db:"refresh_token"`
 	TokenType    string    `json:"token_type,omitempty" db:"token_type"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty" db:"expires_at"`
-	CreatedAt    time.Time `json:"created_at" db:"created_at"`
+	ExpiresAt        time.Time `json:"expires_at,omitempty" db:"expires_at"`
+	RefreshExpiresAt time.Time `json:"refresh_expires_at,omitempty" db:"refresh_expires_at"`
+	CreatedAt        time.Time `json:"created_at" db:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at" db:"updated_at"`
 }
 

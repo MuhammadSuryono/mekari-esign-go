@@ -18,14 +18,14 @@ import (
 	"mekari-esign/internal/infrastructure/httpclient"
 	"mekari-esign/internal/infrastructure/nav"
 	"mekari-esign/internal/infrastructure/oauth2"
-	"mekari-esign/internal/infrastructure/redis"
+	"mekari-esign/internal/infrastructure/kv"
 	"mekari-esign/internal/infrastructure/repository"
 )
 
 const (
-	// Redis key prefix for document info
+	// SQLite KV key prefix for document info
 	documentInfoKeyPrefix = "mekari:document:info:"
-	// Redis key prefix for NAV setup cache (by entry_no)
+	// SQLite KV key prefix for NAV setup cache (by entry_no)
 	navSetupKeyPrefix = "mekari:nav_setup:"
 )
 
@@ -40,7 +40,7 @@ type WebhookUsecase interface {
 
 type webhookUsecase struct {
 	config        *config.Config
-	redisClient   *redis.RedisClient
+	kvStore   *kv.Store
 	docService    document.DocumentService
 	tokenService  oauth2.TokenService
 	hmacSignature *httpclient.HMACSignature
@@ -53,7 +53,7 @@ type webhookUsecase struct {
 
 func NewWebhookUsecase(
 	cfg *config.Config,
-	redisClient *redis.RedisClient,
+	kvStore *kv.Store,
 	docService document.DocumentService,
 	tokenService oauth2.TokenService,
 	navClient *nav.Client,
@@ -63,7 +63,7 @@ func NewWebhookUsecase(
 ) WebhookUsecase {
 	uc := &webhookUsecase{
 		config:       cfg,
-		redisClient:  redisClient,
+		kvStore:  kvStore,
 		docService:   docService,
 		tokenService: tokenService,
 		navClient:    navClient,
@@ -131,15 +131,15 @@ func (u *webhookUsecase) ProcessWebhook(ctx context.Context, payload *entity.Web
 		zap.String("filename", payload.Data.Attributes.Filename),
 	)
 
-	// Get document mapping from Redis using document ID
+	// Get document mapping from SQLite KV using document ID
 	documentKey := documentKeyPrefix + documentID
-	mappingData, err := u.redisClient.Get(ctx, documentKey)
+	mappingData, err := u.kvStore.Get(ctx, documentKey)
 	if err != nil {
-		u.logger.Error("Failed to get document mapping from Redis",
+		u.logger.Error("Failed to get document mapping from SQLite KV",
 			zap.String("document_id", documentID),
 			zap.Error(err),
 		)
-		return fmt.Errorf("document not found in Redis: %w", err)
+		return fmt.Errorf("document not found in SQLite KV: %w", err)
 	}
 
 	// Parse document mapping
@@ -331,7 +331,7 @@ func (u *webhookUsecase) RequestStamping(ctx context.Context, email string, sign
 
 	mapping.Stage = stageStampRequested
 	mapping.ActiveDocumentID = stampResp.Data.ID
-	if err := saveDocumentMapping(ctx, u.redisClient, mapping); err != nil {
+	if err := saveDocumentMapping(ctx, u.kvStore, mapping); err != nil {
 		u.logger.Error("Stamp request succeeded but stage was not saved",
 			zap.String("stamp_doc_id", stampResp.Data.ID),
 			zap.Int("entry_no", mapping.EntryNo),
@@ -340,7 +340,7 @@ func (u *webhookUsecase) RequestStamping(ctx context.Context, email string, sign
 		return fmt.Errorf("stamp succeeded but failed to save stage: %w", err)
 	}
 
-	u.logger.Info("Stamp document mapping saved to Redis",
+	u.logger.Info("Stamp document mapping saved to SQLite KV",
 		zap.String("stamp_doc_id", stampResp.Data.ID),
 		zap.String("email", email),
 		zap.String("invoice_number", mapping.InvoiceNumber),
@@ -356,7 +356,7 @@ func (u *webhookUsecase) getNAVSetupCached(ctx context.Context, entryNo int) (*e
 	cacheKey := navSetupKeyPrefix + strconv.Itoa(entryNo)
 
 	// Try to get from cache
-	cached, err := u.redisClient.Get(ctx, cacheKey)
+	cached, err := u.kvStore.Get(ctx, cacheKey)
 	if err == nil && cached != "" {
 		var setup entity.NAVSetup
 		if err := json.Unmarshal([]byte(cached), &setup); err == nil {
@@ -376,7 +376,7 @@ func (u *webhookUsecase) getNAVSetupCached(ctx context.Context, entryNo int) (*e
 
 	// Cache the setup (no expiration - permanent for this entry_no)
 	setupJSON, _ := json.Marshal(setup)
-	if err := u.redisClient.Set(ctx, cacheKey, string(setupJSON), 0); err != nil {
+	if err := u.kvStore.Set(ctx, cacheKey, string(setupJSON), 0); err != nil {
 		u.logger.Warn("Failed to cache NAV setup", zap.Error(err))
 	} else {
 		u.logger.Info("NAV setup cached",

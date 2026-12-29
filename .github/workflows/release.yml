@@ -1,24 +1,25 @@
-# GitHub Actions workflow for building and releasing Mekari E-Sign
-# This workflow:
-# 1. Builds Windows executable on tag push
-# 2. Creates GitHub release
-# 3. Uploads release assets for auto-update
+# GitHub Actions workflow for testing and releasing Mekari E-Sign (SQLite-only)
+# - On pushes/PRs: runs Go tests
+# - On version tags (v*.*.*): builds Windows + Linux packages, Windows installer, and publishes GitHub Release
+# No PostgreSQL, Redis, or NSSM downloads are required.
 
 name: Release
 
 on:
   push:
+    branches: [main, dev]
     tags:
       - 'v*.*.*'
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-windows:
-    name: Build Windows
-    runs-on: windows-latest
-    
+  test:
+    name: Test
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -26,7 +27,25 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.24'
+
+      - name: Run tests
+        run: go test -v ./...
+
+  build-windows:
+    name: Build Windows
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: test
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
 
       - name: Get version from tag
         id: get_version
@@ -38,7 +57,7 @@ jobs:
         run: |
           VERSION=${{ steps.get_version.outputs.VERSION }}
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
-            -ldflags "-X mekari-esign/updater.Version=${VERSION} -s -w" \
+            -ldflags "-X mekari-esign/updater.Version=${VERSION} -X mekari-esign/updater.DefaultConfig.Owner=${{ github.repository_owner }} -X mekari-esign/updater.DefaultConfig.Repo=${{ github.event.repository.name }} -s -w" \
             -o bin/windows/mekari-esign.exe \
             ./cmd/service/main.go
 
@@ -68,9 +87,10 @@ jobs:
 
   build-installer:
     name: Build Windows Installer
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, build-windows]
     runs-on: windows-latest
-    needs: build-windows
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -80,11 +100,6 @@ jobs:
         with:
           name: windows-release
           path: dist
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
 
       - name: Get version from tag
         id: get_version
@@ -98,65 +113,17 @@ jobs:
           cd dist
           7z x mekari-esign-windows-amd64.zip -o../bin/windows -y
 
-      - name: Download Redis
-        shell: bash
-        run: |
-          REDIS_URL="https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip"
-          mkdir -p embedded/redis-win
-          echo "Downloading Redis..."
-          curl -L -o redis.zip "$REDIS_URL" --progress-bar --retry 3 --retry-delay 5
-          7z x redis.zip -oembedded/redis-win -y
-          rm redis.zip
-
-      - name: Download PostgreSQL
-        shell: bash
-        run: |
-          PG_URL="https://get.enterprisedb.com/postgresql/postgresql-15.4-1-windows-x64-binaries.zip"
-          mkdir -p embedded
-          echo "Downloading PostgreSQL (this may take a while ~200MB)..."
-          curl -L -o pgsql.zip "$PG_URL" --progress-bar --retry 3 --retry-delay 5 --connect-timeout 60 --max-time 600
-          echo "Extracting PostgreSQL..."
-          7z x pgsql.zip -oembedded -y
-          mv embedded/pgsql embedded/pgsql-portable
-          rm pgsql.zip
-
-      - name: Install NSSM via Chocolatey
-        shell: powershell
-        run: |
-          Write-Host "Installing NSSM via Chocolatey..."
-          choco install nssm -y --no-progress
-          
-          # Copy to tools directory for installer
-          New-Item -ItemType Directory -Force -Path tools | Out-Null
-          $nssmPath = (Get-Command nssm -ErrorAction SilentlyContinue).Source
-          if ($nssmPath) {
-            Copy-Item $nssmPath -Destination tools\nssm.exe
-            Write-Host "NSSM installed successfully: $nssmPath"
-          } else {
-            # Fallback: find in chocolatey lib
-            $nssmExe = Get-ChildItem -Path "$env:ChocolateyInstall\lib\nssm*" -Recurse -Filter "nssm.exe" | 
-                       Where-Object { $_.Directory.Name -eq "win64" } | 
-                       Select-Object -First 1
-            if ($nssmExe) {
-              Copy-Item $nssmExe.FullName -Destination tools\nssm.exe
-              Write-Host "NSSM copied from: $($nssmExe.FullName)"
-            } else {
-              Write-Error "NSSM not found!"
-              exit 1
-            }
-          }
-
       - name: Install Inno Setup
         shell: powershell
         run: |
-          choco install innosetup -y
+          choco install innosetup -y --no-progress
 
       - name: Update version in setup.iss
         shell: powershell
         run: |
           $content = Get-Content installer\inno-setup\setup.iss -Raw
           $content = $content -replace '#define MyAppVersion ".*"', "#define MyAppVersion `"${{ steps.get_version.outputs.VERSION }}`""
-          Set-Content installer\inno-setup\setup.iss -Value $content
+          Set-Content installer\inno-setup\setup.iss -Value $content -Encoding utf8
 
       - name: Build installer
         shell: cmd
@@ -169,78 +136,12 @@ jobs:
           name: windows-installer
           path: dist/MekariEsignSetup-*.exe
 
-  create-release:
-    name: Create GitHub Release
-    runs-on: ubuntu-latest
-    needs: [build-windows, build-installer]
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Get version from tag
-        id: get_version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-
-      - name: Download Windows build
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-release
-          path: dist
-
-      - name: Download Windows installer
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-installer
-          path: dist
-
-      - name: List artifacts
-        run: ls -la dist/
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          name: Mekari E-Sign v${{ steps.get_version.outputs.VERSION }}
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            dist/mekari-esign-windows-amd64.zip
-            dist/mekari-esign-windows-amd64.zip.sha256
-            dist/MekariEsignSetup-*.exe
-          body: |
-            ## Installation
-
-            ### Option 1: Full Installer (Recommended)
-            Download and run `MekariEsignSetup-${{ steps.get_version.outputs.VERSION }}.exe` for a complete installation including:
-            - Mekari E-Sign Service
-            - Redis (embedded)
-            - PostgreSQL (embedded)
-            - Auto-start configuration
-            - Scheduled daily updates
-
-            ### Option 2: Manual Installation
-            1. Download `mekari-esign-windows-amd64.zip`
-            2. Extract to your desired location
-            3. Configure `config.yml`
-            4. Run `mekari-esign.exe -install` as Administrator
-
-            ## Verify Download
-            ```
-            sha256sum -c mekari-esign-windows-amd64.zip.sha256
-            ```
-
-            ## Auto-Update
-            Existing installations will automatically check for updates daily at 3:00 AM.
-            To manually update, run: `mekari-esign.exe -update`
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # Build for other platforms (optional - for future expansion)
   build-linux:
     name: Build Linux
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: test
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -248,7 +149,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.24'
 
       - name: Get version from tag
         id: get_version
@@ -258,7 +159,7 @@ jobs:
         run: |
           VERSION=${{ steps.get_version.outputs.VERSION }}
           CGO_ENABLED=0 go build \
-            -ldflags "-X mekari-esign/updater.Version=${VERSION} -s -w" \
+            -ldflags "-X mekari-esign/updater.Version=${VERSION} -X mekari-esign/updater.DefaultConfig.Owner=${{ github.repository_owner }} -X mekari-esign/updater.DefaultConfig.Repo=${{ github.event.repository.name }} -s -w" \
             -o bin/linux/mekari-esign \
             ./cmd/service/main.go
 
@@ -279,3 +180,76 @@ jobs:
             dist/mekari-esign-linux-amd64.tar.gz
             dist/mekari-esign-linux-amd64.tar.gz.sha256
 
+  create-release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test, build-windows, build-installer, build-linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get version from tag
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: dist
+
+      - name: Download Linux build
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+
+      - name: List artifacts
+        run: ls -la dist/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          name: Mekari E-Sign v${{ steps.get_version.outputs.VERSION }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/mekari-esign-windows-amd64.zip
+            dist/mekari-esign-windows-amd64.zip.sha256
+            dist/MekariEsignSetup-*.exe
+            dist/mekari-esign-linux-amd64.tar.gz
+            dist/mekari-esign-linux-amd64.tar.gz.sha256
+          body: |
+            ## Installation
+
+            ### Option 1: Full Installer (Recommended)
+            Download and run `MekariEsignSetup-${{ steps.get_version.outputs.VERSION }}.exe`. No PostgreSQL, Redis, or NSSM required:
+            - Mekari E-Sign Service with embedded SQLite database
+            - Auto-start configuration
+            - Scheduled daily updates
+
+            ### Option 2: Manual Installation
+            1. Download `mekari-esign-windows-amd64.zip`
+            2. Extract to your desired location
+            3. Configure `config.yml`
+            4. Run `mekari-esign.exe -install` as Administrator
+
+            ## Verify Download
+            ```
+            sha256sum -c mekari-esign-windows-amd64.zip.sha256
+            ```
+
+            ## Auto-Update
+            Existing installations will automatically check for updates daily at 3:00 AM.
+            To manually update, run: `mekari-esign.exe -update`
+
+            ## Note for Upgrades from Older Versions
+            This release uses SQLite and does not read existing PostgreSQL/Redis data. Start with a fresh database and re-authorize OAuth if needed.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
